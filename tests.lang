@@ -1,0 +1,75 @@
+import "registry.lang"
+import "extract.lang"
+import "io.lang"
+import "verify.lang"
+import "mutations.lang"
+import "cli-tests.lang"
+
+-- A missing or ambiguous definition cannot become a checked subject.
+def sampleEq : Text := "static uint64_t nl_eq(uint64_t a, uint64_t b) \{\n  return a == b ? 1u : 0u;\n}\n"
+def lawExtract : Path (Option Text) (extract eqHelper (textConcat sampleEq "other\n")) (some sampleEq) := refl
+def lawMissing : Path (Option Text) (extract eqHelper "") none := refl
+def lawDuplicate : Path (Option Text) (extract eqHelper (textConcat sampleEq sampleEq)) none := refl
+def lawChanged : Path (Option Text) (extract eqHelper "static uint64_t nl_eq(uint64_t a, uint64_t b) \{\n  return a != b ? 1u : 0u;\n}\n") (some "static uint64_t nl_eq(uint64_t a, uint64_t b) \{\n  return a != b ? 1u : 0u;\n}\n") := refl
+def lawSignature : Path (Option Text) (extract eqHelper "static uint64_t nl_eq(uint32_t a, uint64_t b) \{\n  return a == b ? 1u : 0u;\n}\n") none := refl
+def lawSources : Path (Prod (List Text) (List Text)) (pair (namesFor errand) (namesFor notary)) (pair ["nl_eq", "nl_le", "nl_carry", "nl_div", "add_deadline_ns"] ["nl_eq", "nl_le", "nl_carry", "nl_div"]) := refl
+def lawNative : Path (Prod Bool Bool) (pair (proofOK "helperLaw" "PROVED helperLaw theorem=0123\n") (proofOK "helperLaw" "PROVED divideLaw theorem=0123\n")) (pair true false) := refl
+def lawAbsent : Path Bool (proofOK "helperLaw" "OPEN helperLaw\n") false := refl
+
+-- The compiler must still emit the unique definition in the local writer.
+def emittedEq : Text := "\"\\nstatic uint64_t nl_eq(uint64_t a, uint64_t b) \{\\n  return a == b ? 1u : 0u;\\n}\\n\""
+def lawWriter : Path (Prod Bool (Prod Bool Bool)) (pair (inWriter eqHelper emittedEq sampleEq) (pair (inWriter eqHelper (textConcat emittedEq emittedEq) sampleEq) (inWriter eqHelper emittedEq (textReplace "==" "!=" sampleEq)))) (pair true (pair false false)) := refl
+def lawMacro : Path (Option Text) (extract eqHelper (textConcat "#define nl_eq foo\n" sampleEq)) none := refl
+def lawContinued : Path (Option Text) (extract eqHelper (textReplace "a ==" "a \\\n==" sampleEq)) none := refl
+def receipt : Text := "PROVED helperLaw theorem={helpersGoal} goal={helpersGoal} assumptions={divideGoal} dependencies={divideGoal}\n"
+def lawReplay : Path (List Bool) [sameProof "helperLaw" helpersGoal receipt receipt, sameProof "helperLaw" helpersGoal receipt (textReplace "PROVED" "REFUTED" receipt), sameProof "helperLaw" divideGoal receipt receipt, sameProof "helperLaw" helpersGoal receipt (textReplace "dependencies=" "changed=" receipt), sameProof "helperLaw" helpersGoal "PROVED helperLaw theorem=0123\n" "PROVED helperLaw theorem=0123\n"] [true, false, false, false, false] := refl
+def checked : Text := "\{\"schema\":\"warrant-check-v1\",\"status\":\"CHECKED\",\"ok\":true,\"counts\":\{\"parsed\":249,\"typed\":249,\"laws_discharged\":87},\"diagnostics\":[]}"
+def lawProgress : Path (List Bool) [checkedLaw 87 checked, checkedLaw 86 checked, checkedLaw 87 (textReplace "true" "false" checked), checkedLaw 87 (textReplace "\"typed\":249" "\"typed\":248" checked), checkedLaw 87 "junk"] [true, false, false, false, false] := refl
+
+def lawCommand : Path (List (Option (Prod Nat (Prod Bytes Bytes)))) (map captureResult [procExited 0 b"out" b"err", procExited 1 b"" b"no", procSignaled 9 b"" b"", procSpawnFailed fsIo, procTimedOut b"" b"", procOver]) [some (pair 0 (pair b"out" b"err")), some (pair 1 (pair b"" b"no")), none, none, none, none] := refl
+def lawFlags : Path (Prod (List Bytes) (List Bytes)) (pair (emitArgs errand natops "/tmp/a b.c") (emitArgs notary entries "/tmp/a b.c")) (pair [b"build/langc", b"--kit", b"build", b"test/ir/natops.lang", b"-o", b"/tmp/a b.c", b"--c99"] [b"build/langc", b"--kit", b"build", b"examples/entries.lang", b"--c99", b"/tmp/a b.c"]) := refl
+def lawHeader : Path Text (helpersSource sampleEq "le\n" "carry\n") (textConcat "#include <stdint.h>\n" (textConcat sampleEq "\nle\n\ncarry\n")) := refl
+def lawDeadlineInput : Path Text (deadlineSource "f\n") "#include <stdint.h>\nf\n" := refl
+def lawProofKey : Path (Prod Text Text) (pair (proofPath helperPlan) (proofPath dividePlan)) (pair "test/m1/helpers.c" "test/m2/divide.c") := refl
+def lawModes : Path (List (Option (List Producer))) (map selection ["--all", "errand", "notary", "other"]) [some [errand, notary], some [errand], some [notary], none] := refl
+
+def lawProofCommand : Path (Prod (List Bytes) (List Bytes)) (pair (proveArgs helperPlan) (replayArgs helperPlan)) (pair [b"build/langc", b"c-prove", b"test/m1/helpers.c", b"--expect", b"kernel/goals/m1/helperLaw.goal", b"-o", b"helperLaw.record"] [b"build/langc", b"c-replay", b"test/m1/helpers.c", b"--expect", b"kernel/goals/m1/helperLaw.goal", b"--offline", b"helperLaw.record"]) := refl
+def lawDivisionCommand : Path (Prod (List Bytes) (List Bytes)) (pair (proveArgs dividePlan) (replayArgs dividePlan)) (pair [b"build/langc", b"flow-prove", b"test/m2/divide.c", b"--expect", b"kernel/goals/m2/divideLaw.goal", b"-o", b"divideLaw.record"] [b"build/langc", b"flow-replay", b"test/m2/divide.c", b"--expect", b"kernel/goals/m2/divideLaw.goal", b"--offline", b"divideLaw.record"]) := refl
+def lawProofBinding : Path (List Bool) [goalMatches helperPlan "helperLaw {helpersGoal}\n", goalMatches helperPlan "helperLaw {divideGoal}\n", goalMatches helperPlan "divideLaw {helpersGoal}\n"] [true, false, false] := refl
+def lawScript : Path Bytes (attachLaw b"def x := code\n" b"law\n") b"def x := code\nlaw\n" := refl
+def lawReport : Path (Prod (List Text) (List Text)) (pair (map lawName (subjectsFor errand)) (map lawName (subjectsFor notary))) (pair ["helperLaw", "helperLaw", "helperLaw", "divideLaw", "deadlineLaw"] ["helperLaw", "helperLaw", "helperLaw", "divideLaw"]) := refl
+
+def lawUnexpected : Path (Prod Bool Bool) (pair (sameBodies (pair "A" "B") (pair "A" "B")) (sameBodies (pair "A" "B") (pair "A" "C"))) (pair true false) := refl
+def lawDivReference : Path Text (divideSource "nl_div\n") "#include <stdint.h>\nuint64_t divide(uint64_t x, uint64_t d) \{\n    if (d == 0u) return 0u;\n    return x / d;\n}\n\nnl_div\n" := refl
+def lawExplain : Path (Prod (Option Text) (Option Text)) (pair (describe "nl_eq") (describe "typo")) (pair (some "nl_eq  errand-lang,notary-lang  src/c99.c  test/ir/natops.lang  helperLaw") none) := refl
+def lawSourcePair : Path (List Text) [inputFor eqHelper (emitted "N" "E"), inputFor leHelper (emitted "N" "E"), otherInput eqHelper (emitted "N" "E"), otherInput leHelper (emitted "N" "E")] ["N", "E", "E", "N"] := refl
+
+def lawUsage : Path (List Bool) (map validArgs [[b"check", b"--all"], [b"check", b"errand"], [b"check", b"notary"], [b"check"], [b"check", b"--all", b"other"], [b"explain", b"nl_carry"], [b"check", b"typo"], [b"list"]]) [true, true, true, false, false, true, false, true] := refl
+
+def lawRewrite : Path (List (Option Text)) (map (substituteOnce "==" "!=") ["a == b", "missing", "a == b == c"]) [some "a != b", none, none] := refl
+def lawControl : Path (List Bool) (map (rejectedWith "INVALID STALE") [pair 1 (pair b"INVALID STALE\n" b"details"), pair 2 (pair b"INVALID STALE\n" b"details"), pair 0 (pair b"INVALID STALE\n" b""), pair 1 (pair b"ERROR IO\n" b""), pair 1 (pair b"INVALID STALE2\n" b"")]) [true, false, false, false, false] := refl
+def testBoundary : Text := "\{\"schema\":\"warrant-check-v1\",\"ok\":false,\"status\":\"INVALID\",\"diagnostics\":[\{\"code\":\"PATH_BOUNDARY\",\"def\":\"deadlineLaw\"}]}"
+def lawBoundary : Path (List Bool) (map boundaryFailure [testBoundary, checked, textReplace "deadlineLaw" "other" testBoundary, textReplace "PATH_BOUNDARY" "IO" testBoundary]) [true, false, false, false] := refl
+
+def sampleDeadline : Text := "static uint64_t add_deadline_ns(uint64_t start_ns, uint64_t dur_ns) \{\n  return UINT64_MAX;\n}\n"
+def lawContext : Path (List Bool) (map (activeDefinition deadline sampleDeadline) [textReplace "UINT64_MAX" "18446744073709551615ULL" sampleDeadline, textReplace "UINT64_MAX" "0u" sampleDeadline, "", sampleDeadline]) [true, false, false, false] := refl
+def lawActive : Path (List Bool) (map (activeDefinition eqHelper sampleEq) [sampleEq, textConcat sampleEq sampleEq, textReplace "==" "!=" sampleEq, ""]) [true, false, false, false] := refl
+def lawDrift : Path (List Bool) (map (otherCopyOK eqHelper sampleEq) ["", sampleEq, textConcat sampleEq sampleEq, textReplace "==" "!=" sampleEq]) [true, true, false, false] := refl
+def lawCommentRejected : Path (Option Text) (extract eqHelper (textReplace "a ==" "a /* changed */ ==" sampleEq)) none := refl
+def lawConvert : Path (List Bytes) (cppArgs (fsPathOf b"/usr/bin/tcc") "src/run/cmd_proc.c") [b"/usr/bin/tcc", b"-std=c99", b"-Isrc", b"-Ivendor/bearssl/inc", b"-E", b"-P", b"src/run/cmd_proc.c"] := refl
+
+def lawTieArgs : Path (List Bytes) carryAtZero [b"build/langc", b"c-eval", b"test/m1/helpers.c", b"nl_carry", b"0", b"0"] := refl
+def lawWitness : Path (List Bool) [tieWitness "0\n" "1\n", tieWitness "0\n" "0\n", tieWitness "1\n" "1\n", tieWitness "0" "1"] [true, false, false, false] := refl
+
+def lawCliControl : Path (List Bool) (map (controlFailed "PATH_BOUNDARY") [pair 1 (pair b"MATCH\nBLOCK deadline PATH_BOUNDARY\n" b""), pair 1 (pair b"BLOCK other\n" b""), pair 0 (pair b"BLOCK PATH_BOUNDARY\n" b""), pair 1 (pair b"PASS 5 functions\n" b"PATH_BOUNDARY"), pair 2 (pair b"BLOCK PATH_BOUNDARY\n" b"")]) [true, false, false, false, false] := refl
+def lawBadInput : Path (List Bool) (map validArgs [[b"explain", b"nl_div"], [b"explain", b"unknown"], [b"list", b"all"], [b"check", b"\xff"], []]) [true, false, false, false, false] := refl
+
+def lawWhitespaceDuplicate : Path (Option Text) (extract eqHelper (textConcat sampleEq (textReplace "nl_eq(" "nl_eq (" sampleEq))) none := refl
+def lawOtherSignature : Path Bool (otherCopyOK eqHelper sampleEq (textReplace "nl_eq(" "nl_eq (" sampleEq)) false := refl
+def lawDriverInputs : Path (List Text) (producerInputs notary) ["../notary-lang/build/langc", "../notary-lang/src/c99.c", "../notary-lang/test/ir/natops.lang", "../notary-lang/examples/entries.lang"] := refl
+def lawErrandInputs : Path (List Text) (producerInputs errand) ["../errand-lang/build/langc", "../errand-lang/src/c99.c", "../errand-lang/test/ir/natops.lang", "../errand-lang/examples/entries.lang", "../errand-lang/src/run/cmd_proc.c"] := refl
+def lawUnstable : Path (List Bool) [unchanged b"first" b"first", unchanged b"first" b"second", unchanged b"" b""] [true, false, false] := refl
+
+def lawTranslationType : Path (List Bool) (map wordType ["typedef unsigned long long uint64_t;\n", "typedef unsigned int uint64_t;\n", "typedef unsigned long long __uint64_t;\n", "typedef unsigned long long uint64_t;\ntypedef unsigned int uint64_t;\n", ""]) [true, false, false, false, false] := refl
+def main : Entry := entryOf 25165824 0 (here suite) onInterrupt
+def integration : Entry := entryOf 16777216 0 (here integrationSuite) onInterrupt

@@ -1,0 +1,8 @@
+import "registry.lang"
+import "extract.lang"
+import "io.lang"
+import "verify.lang"
+
+def usage : Action := message "Usage: warrant-gate check (--all | errand | notary)\n       warrant-gate list\n       warrant-gate explain FUNCTION" (exitCodeOf 2)
+def dispatch : List Bytes -> Action := fun (args : List Bytes) => option usage (fun (r : Request) => either (fun (info : Text) => message info (exitCodeOf 0)) (fun (ps : List Producer) => here (fun (root : Text) => checkSelected root ps)) r) (request args)
+def main : Entry := entryOf 12582912 0 (scriptBind (List Bytes) ExitCode argv dispatch) onInterrupt

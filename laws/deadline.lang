@@ -1,0 +1,2 @@
+-- The returned deadline saturates when the 64-bit addition carries.
+def deadlineLaw : (start : U64) -> (duration : U64) -> Path U64 (eval function0 start duration) (pick U64 (overflow start duration) max64 (add64 start duration)) := fun start duration (i : I) => pick U64 (second (comparisons start duration b0 @ i)) max64 (add64 start duration)

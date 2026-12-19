@@ -1,0 +1,78 @@
+import "registry.lang"
+import "extract.lang"
+import "io.lang"
+
+def emitArgs : Producer -> Text -> Text -> List Bytes := fun (p : Producer) (input output : Text) => listAppend [b"build/langc", b"--kit", b"build", textToBytes input] (boolIf (isErrand p) [b"-o", textToBytes output, b"--c99"] [b"--c99", textToBytes output])
+
+def header : Text := "#include <stdint.h>\n"
+def helpersSource : Text -> Text -> Text -> Text := fun (eq le carry : Text) => "{header}{eq}\n{le}\n{carry}"
+def divideSource : Text -> Text := fun (div : Text) => "{header}uint64_t divide(uint64_t x, uint64_t d) \{\n    if (d == 0u) return 0u;\n    return x / d;\n}\n\n{div}"
+def deadlineSource : Text -> Text := fun (f : Text) => "{header}{f}"
+
+def attachLaw : Bytes -> Bytes -> Bytes := fun (terms theorem : Bytes) => bytesConcat terms theorem
+def goalMatches : Plan -> Text -> Bool := fun (p : Plan) (line : Text) => textEq line "{proofName p} {proofGoal p}\n"
+def record : Plan -> Bytes := fun (p : Plan) => textToBytes "{proofName p}.record"
+def proofArgs : Plan -> Text -> Bytes -> List Bytes := fun (p : Plan) (mode : Text) (lastArg : Bytes) => ([b"build/langc", textToBytes "{verb p}-{mode}", textToBytes (proofPath p), b"--expect", textToBytes (goalPath p), lastArg, record p])
+def proveArgs : Plan -> List Bytes := fun (p : Plan) => proofArgs p "prove" b"-o"
+def replayArgs : Plan -> List Bytes := fun (p : Plan) => proofArgs p "replay" b"--offline"
+
+-- The checker resolves proof modules and C paths relative to its working directory.
+-- Keep all mutable files in a fresh Errand temporary directory for this invocation.
+def links : Text -> List Text -> Bytes -> List Bytes := fun (base : Text) (files : List Text) (dest : Bytes) => listAppend [b"/bin/ln", b"-s"] (listAppend (map (fun (f : Text) => textToBytes "{base}/{f}") files) [dest])
+def setup : Text -> Text -> Next -> Action := fun (w dir : Text) (k : Next) => quiet "layout" dir [b"/bin/mkdir", b"-p", b"build", b"test/m1", b"test/m2"] (fun (_ : Unit) => quiet "proof libraries" dir (links w ["LICENSE-APACHE", "LICENSE-MIT", "Makefile", "PIN", "docs", "gen", "kernel", "memory", "profiles", "proofs", "src", "vendor"] b".") (fun (_ : Unit) => quiet "kernel tests" dir [b"/bin/ln", b"-s", textToBytes "{w}/test/kernel", b"test"] (fun (_ : Unit) => quiet "profile evidence" dir (links w ["build/langc", "build/c11", "build/search.dirs", "build/prelude.c", "build/inputs.sha256", "build/inputs.c"] b"build") k)))
+
+def pins : Text -> Next -> Action := fun (w : Text) (k : Next) => pinned "{w}/kernel/LOCK.sha256" kernelPin (fun (_ : Bytes) => pinned "{w}/build/inputs.sha256" inputsPin (fun (_ : Bytes) => pinned "{w}/profiles/darwin-arm64-c11.json" profilePin (fun (_ : Bytes) => quiet "Warrant pins" w [b"/usr/bin/shasum", b"-a", b"256", b"--quiet", b"-c", b"kernel/LOCK.sha256", b"build/inputs.sha256"] k)))
+
+def runText : Text -> Text -> List Bytes -> (Text -> Action) -> Action := fun (label dir : Text) (args : List Bytes) (k : Text -> Action) => runOK label dir args (fun (b : Bytes) => asText label b k)
+def verifyNative : Text -> Plan -> Text -> Next -> Action := fun (dir : Text) (p : Plan) (src : Text) (k : Next) => readText "{dir}/{goalPath p}" (fun (goal : Text) => require (goalMatches p goal) "{proofName p} unexpected goal" (fun (_ : Unit) => writeText "{dir}/{proofPath p}" src (fun (_ : Unit) => runText "{proofName p} prove" dir (proveArgs p) (fun (proved : Text) => runText "{proofName p} replay" dir (replayArgs p) (fun (replayed : Text) => require (sameProof (proofName p) (proofGoal p) proved replayed) "{proofName p} inconsistent replay" (fun (_ : Unit) => report "PROVED {proofName p} offline replay source={digest (textToBytes src)} goal={proofGoal p}" k))))))
+
+-- A custom statement has no native M1 record. Translate the single definition
+-- from this invocation, then check the translation alone and with the pinned law.
+def translate : Text -> Text -> (Bytes -> Action) -> Action := fun (dir src : Text) (k : Bytes -> Action) => writeText "{dir}/deadline.c" src (fun (_ : Unit) => runOK "deadline translate" dir [b"build/langc", b"c-terms", b"deadline.c"] k)
+def checkTerms : Text -> Text -> Bytes -> Int -> Next -> Action := fun (dir file : Text) (program : Bytes) (count : Int) (k : Next) => writeFile "{dir}/{file}" program (fun (_ : Unit) => runText file dir [b"build/langc", b"check", b"--json", textToBytes file] (fun (out : Text) => require (checkedLaw count out) "{file} incomplete Warrant check" k))
+def verifyDeadline : Text -> Text -> Text -> Next -> Action := fun (root dir src : Text) (k : Next) => pinned "{root}/laws/deadline.lang" deadlinePin (fun (theorem : Bytes) => translate dir src (fun (terms : Bytes) => checkTerms dir "translated.lang" terms 86 (fun (_ : Unit) => checkTerms dir "deadline.lang" (attachLaw terms theorem) 87 (fun (_ : Unit) => report "CHECKED deadlineLaw source={digest (textToBytes src)} terms={digest terms} law={deadlinePin}" k))))
+
+-- Compile the two existing IR fixtures. An Entry build takes a different path.
+-- Emitted is the complete C output for natops, then for entries. Bodies is the
+-- helper proof input, then the division proof input. The Unit tag makes the
+-- checker refuse one where the other is expected.
+def Emitted : Type 0 := Prod Unit (Prod Text Text)
+def Bodies : Type 0 := Prod Text Text
+def emitted : Text -> Text -> Emitted := fun (fromNatops fromEntries : Text) => pair unit (pair fromNatops fromEntries)
+def sameBodies : Bodies -> Bodies -> Bool := fun (a b : Bodies) => boolAnd (textEq (first a) (first b)) (textEq (second a) (second b))
+def inputFor : Subject -> Emitted -> Text := fun (s : Subject) (c : Emitted) => boolIf (textEq (originPath (sourceOf s)) natops) (first (second c)) (second (second c))
+def otherInput : Subject -> Emitted -> Text := fun (s : Subject) (c : Emitted) => boolIf (textEq (originPath (sourceOf s)) natops) (second (second c)) (first (second c))
+def describeOne : Subject -> Text := fun (s : Subject) => either (fun (f : Text) => "{symbol s}  errand-lang,notary-lang  {generatorFile}  {f}  {lawName s}") (fun (f : Text) => "{symbol s}  errand-lang  {f}  {lawName s}") (sourceOf s)
+def describe : Text -> Option Text := fun (name : Text) => fold (fun (s : Subject) (rest : Option Text) => boolIf (textEq (symbol s) name) (some (describeOne s)) rest) (missing Text) (subjectsFor errand)
+
+def cppArgs : FsPath -> Text -> List Bytes := fun (tcc : FsPath) (file : Text) => ([fsPathBytes tcc, b"-std=c99", b"-Isrc", b"-Ivendor/bearssl/inc", b"-E", b"-P", textToBytes file])
+def compiler : Text -> (FsPath -> Action) -> Action := fun (root : Text) (k : FsPath -> Action) => runText "locate TinyCC" root [b"/usr/bin/which", b"tcc"] (fun (out : Text) => (fun (path : Text) => require (textStartsWith "/" path) "expected absolute TinyCC path" (fun (_ : Unit) => readFile path 1048576 (fun (b : Bytes) => readText "{root}/../warrant-lang/profiles/compiler.sha256" (fun (pinsText : Text) => require (textEq (firstLine pinsText) "{digest b}  -") "TinyCC profile mismatch" (fun (_ : Unit) => asPath path k))))) (firstLine out))
+-- The pinned Darwin header gives uint64_t the rank of unsigned long long.
+def wordType : Text -> Bool := fun (src : Text) => boolAnd (has "\ntypedef unsigned long long uint64_t;\n" (textConcat "\n" src)) (once " uint64_t;" (textReplace "\t" " " src))
+def preprocess : FsPath -> Text -> Text -> (Text -> Action) -> Action := fun (tcc : FsPath) (base file : Text) (k : Text -> Action) => child true "preprocess {file}" base (cppArgs tcc file) (fun (r : Capture) => require (intEq (status r) 0) "preprocess {file} {excerpt (errBytes r)}" (fun (_ : Unit) => asText file (outBytes r) (fun (out : Text) => require (wordType out) "unsupported uint64_t declaration in {file}" (fun (_ : Unit) => k out))))
+def outputPath : Text -> Producer -> Text -> Text := fun (dir : Text) (p : Producer) (tag : Text) => "{dir}/{repo p}-{tag}.c"
+def generate : Text -> Text -> Producer -> Text -> Text -> (Text -> Action) -> Action := fun (base dir : Text) (p : Producer) (input tag : Text) (k : Text -> Action) => (fun (out : Text) => quiet "{repo p} emit {input}" base (emitArgs p input out) (fun (_ : Unit) => readText out k)) (outputPath dir p tag)
+def matchGenerated : Producer -> Text -> Emitted -> Subject -> (Text -> Action) -> Action := fun (p : Producer) (writer : Text) (sources : Emitted) (s : Subject) (k : Text -> Action) => option (stop "{repo p} {symbol s} missing, ambiguous or unsupported in {originPath (sourceOf s)}") (fun (f : Text) => require (inWriter s writer f) "{repo p} {symbol s} differs from {generatorFile}, rebuild and review the writer" (fun (_ : Unit) => require (otherCopyOK s f (otherInput s sources)) "{repo p} conflicting copy of {symbol s}" (fun (_ : Unit) => k f))) (extract s (inputFor s sources))
+def collect : Producer -> Text -> Emitted -> (Bodies -> Action) -> Action := fun (p : Producer) (writer : Text) (sources : Emitted) (k : Bodies -> Action) => matchGenerated p writer sources eqHelper (fun (eq : Text) => matchGenerated p writer sources leHelper (fun (le : Text) => matchGenerated p writer sources carryHelper (fun (carry : Text) => matchGenerated p writer sources divHelper (fun (div : Text) => k (pair (helpersSource eq le carry) (divideSource div))))))
+def contextual : Text -> Text -> Producer -> Text -> Bodies -> Next -> Action := fun (root dir : Text) (p : Producer) (base : Text) (raw : Bodies) (k : Next) => compiler root (fun (tcc : FsPath) => preprocess tcc base generatorFile (fun (writer : Text) => preprocess tcc base (outputPath dir p "natops") (fun (a : Text) => preprocess tcc base (outputPath dir p "entries") (fun (b : Text) => collect p writer (emitted a b) (fun (active : Bodies) => require (sameBodies raw active) "{repo p} preprocessing changed the emitted definitions" k)))))
+def generateBodies : Text -> Text -> Producer -> (Bodies -> Action) -> Action := fun (root dir : Text) (p : Producer) (k : Bodies -> Action) => (fun (base : Text) => readText "{base}/{generatorFile}" (fun (writer : Text) => generate base dir p natops "natops" (fun (a : Text) => generate base dir p entries "entries" (fun (b : Text) => collect p writer (emitted a b) (fun (bundle : Bodies) => contextual root dir p base bundle (fun (_ : Unit) => report "MATCH {repo p} {textJoin " " (map symbol shared)} writer={digest (textToBytes writer)}" (fun (_ : Unit) => k bundle))))))) "{root}/../{repo p}"
+def readDeadline : Text -> (Text -> Action) -> Action := fun (root : Text) (k : Text -> Action) => (fun (base file : Text) => readText "{base}/{file}" (fun (src : Text) => option (stop "{repo errand} {symbol deadline} missing, ambiguous or unsupported") (fun (f : Text) => compiler root (fun (tcc : FsPath) => preprocess tcc base file (fun (cpp : Text) => require (activeDefinition deadline f cpp) "deadline macro or active definition mismatch" (fun (_ : Unit) => k (deadlineSource f))))) (extract deadline src))) "{root}/../{repo errand}" (originPath (sourceOf deadline))
+
+-- A joint run checks the proof once only after both producers agree byte for byte.
+def bothProviders : Text -> Text -> (Bodies -> Action) -> Action := fun (root dir : Text) (k : Bodies -> Action) => generateBodies root dir errand (fun (a : Bodies) => generateBodies root dir notary (fun (b : Bodies) => require (sameBodies a b) "producers disagree on arithmetic definitions" (fun (_ : Unit) => k a)))
+def verifyBundle : Text -> Bodies -> Next -> Action := fun (dir : Text) (b : Bodies) (k : Next) => verifyNative dir helperPlan (first b) (fun (_ : Unit) => verifyNative dir dividePlan (second b) k)
+def prepared : Text -> (Text -> Action) -> Action := fun (root : Text) (k : Text -> Action) => (fun (w : Text) => pins w (fun (_ : Unit) => temporary (fun (dir : Text) => setup w dir (fun (_ : Unit) => k dir)))) "{root}/../warrant-lang"
+-- Compare direct inputs again before publishing a pass. This catches drift
+-- during the run without assuming anything about Git or a previous check.
+def producerInputs : Producer -> List Text := fun (p : Producer) => map (fun (f : Text) => "../{repo p}/{f}") (listAppend ["build/langc", generatorFile, natops, entries] (boolIf (isErrand p) [runtimeFile] nil))
+def hasRuntime : List Producer -> Bool := fun (ps : List Producer) => fold (fun (p : Producer) (acc : Bool) => boolOr (isErrand p) acc) false ps
+def directInputs : List Producer -> List Text := fun (ps : List Producer) => listAppend (fold (fun (p : Producer) (xs : List Text) => listAppend (producerInputs p) xs) nil ps) (listAppend (map (fun (f : Text) => "../warrant-lang/{f}") ["build/langc", "kernel/LOCK.sha256", "build/inputs.sha256", "profiles/darwin-arm64-c11.json", goalPath helperPlan, goalPath dividePlan]) (boolIf (hasRuntime ps) ["laws/deadline.lang"] nil))
+def stamp : Text -> List Producer -> (Bytes -> Action) -> Action := fun (root : Text) (ps : List Producer) => runOK "snapshot inputs" root (listAppend [b"/usr/bin/shasum", b"-a", b"256"] (map textToBytes (directInputs ps)))
+def unchanged : Bytes -> Bytes -> Bool := fun (a b : Bytes) => boolAnd (boolNot (bytesEq a b"")) (bytesEq a b)
+def finishCheck : Text -> List Producer -> Bytes -> Next := fun (root : Text) (ps : List Producer) (initial : Bytes) (_ : Unit) => stamp root ps (fun (current : Bytes) => require (unchanged initial current) "inputs changed during verification" (fun (_ : Unit) => pins "{root}/../warrant-lang" (fun (_ : Unit) => report "INPUTS sha256={digest current} Warrant={kernelPin}" (fun (_ : Unit) => message (boolIf (hasRuntime ps) "PASS 5 functions" "PASS 4 functions") (exitCodeOf 0)))))
+def checkSelected : Text -> List Producer -> Action := fun (root : Text) (ps : List Producer) => stamp root ps (fun (before : Bytes) => prepared root (fun (dir : Text) => option (stop "empty selection") (fun (p : Producer) => boolIf (intEq (natToInt (listLen ps)) 2) (bothProviders root dir) (generateBodies root dir p) (fun (b : Bodies) => verifyBundle dir b (fun (_ : Unit) => boolIf (hasRuntime ps) (fun (_ : Unit) => readDeadline root (fun (src : Text) => verifyDeadline root dir src (finishCheck root ps before))) (finishCheck root ps before) unit))) (listGet ps 0)))
+
+def argument : List Bytes -> Nat -> Text := fun (xs : List Bytes) (n : Nat) => option "" (fun (b : Bytes) => resultCase Utf8Err Text Text (fun (_ : Utf8Err) => "") (fun (s : Text) => s) (bytesDecodeUtf8 b)) (listGet xs n)
+def Request : Type 0 := Sum Text (List Producer)
+def request : List Bytes -> Option Request := fun (args : List Bytes) => (fun (op param : Text) (n : Int) => boolIf (boolAnd (intEq n 1) (textEq op "list")) (some (inl (textJoin "\n" (map describeOne (subjectsFor errand))))) (boolIf (intEq n 2) (boolIf (textEq op "check") (option (missing Request) (fun (ps : List Producer) => some (inr ps)) (selection param)) (boolIf (textEq op "explain") (option (missing Request) (fun (s : Text) => some (inl s)) (describe param)) (missing Request))) (missing Request))) (argument args 0) (argument args 1) (natToInt (listLen args))
+def validArgs : List Bytes -> Bool := fun (xs : List Bytes) => option false (fun (_ : Request) => true) (request xs)

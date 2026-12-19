@@ -1,0 +1,53 @@
+-- Registry for the two code generators and the process runtime.
+
+def Producer : Type 0 := Sum Unit Unit
+def errand : Producer := inl unit
+def notary : Producer := inr unit
+def isErrand : Producer -> Bool := fun (p : Producer) => either (fun (_ : Unit) => true) (fun (_ : Unit) => false) p
+def repo : Producer -> Text := fun (p : Producer) => boolIf (isErrand p) "errand-lang" "notary-lang"
+
+-- Left is a generated C99 function with its emitter input. Right is handwritten C.
+def Origin : Type 0 := Sum Text Text
+def natops : Text := "test/ir/natops.lang"
+def entries : Text := "examples/entries.lang"
+def runtimeFile : Text := "src/run/cmd_proc.c"
+def generatorFile : Text := "src/c99.c"
+def originPath : Origin -> Text := fun (o : Origin) => either (fun (t : Text) => t) (fun (t : Text) => t) o
+
+-- Name, parameter declaration, origin, and the law that covers the result.
+def Subject : Type 0 := Prod Text (Prod Text (Prod Origin Text))
+def subject : Text -> Text -> Origin -> Text -> Subject := fun (name params : Text) (origin : Origin) (claim : Text) => pair name (pair params (pair origin claim))
+def symbol : Subject -> Text := fun (s : Subject) => first s
+def parameters : Subject -> Text := fun (s : Subject) => first (second s)
+def sourceOf : Subject -> Origin := fun (s : Subject) => first (second (second s))
+def lawName : Subject -> Text := fun (s : Subject) => second (second (second s))
+def signature : Subject -> Text := fun (s : Subject) => "static uint64_t {symbol s}({parameters s})"
+def binaryParams : Text := "uint64_t a, uint64_t b"
+def eqHelper : Subject := subject "nl_eq" binaryParams (inl natops) "helperLaw"
+def leHelper : Subject := subject "nl_le" binaryParams (inl entries) "helperLaw"
+def carryHelper : Subject := subject "nl_carry" binaryParams (inl natops) "helperLaw"
+def divHelper : Subject := subject "nl_div" "uint64_t x, uint64_t d" (inl natops) "divideLaw"
+def deadline : Subject := subject "add_deadline_ns" "uint64_t start_ns, uint64_t dur_ns" (inr runtimeFile) "deadlineLaw"
+def shared : List Subject := [eqHelper, leHelper, carryHelper, divHelper]
+def subjectsFor : Producer -> List Subject := fun (p : Producer) => listAppend shared (boolIf (isErrand p) [deadline] nil)
+def namesFor : Producer -> List Text := fun (p : Producer) => fold (fun (s : Subject) (rest : List Text) => cons (symbol s) rest) nil (subjectsFor p)
+
+-- Reviewed inputs. An expected goal never comes from the record being checked.
+def profilePin : Text := "52a02b84f3fdf724b5f5e44ec5f2fce4654fb69ac9a82cfe5d7de9d809136822"
+def kernelPin : Text := "64e2db9059b3a60c8f28a18b8fd1b6c93de6134823b8a188ce191af01a622891"
+def inputsPin : Text := "1eb52af4cf798f3836f3fc0f66e3110bafd93976aa2f7cf6abc6de466a9e18a4"
+def deadlinePin : Text := "7d0ab0a3805a602ec322ca94483483019ecf92c1c96a8a9ee3d6924cb714622a"
+def helpersGoal : Text := "28bb8a8bfbf3e6bdd366f9e21d13edbe31a00c962897d49430aeb2aadb9650b7"
+def divideGoal : Text := "c901d88946cf91d5615c49606ea1ff94d363a7ad698f1a4bb6cefe6865eee964"
+
+-- Each native group has one canonical translation unit and pinned goal.
+def Plan : Type 0 := Prod Text (Prod Text (Prod Text (Prod Text Text)))
+def plan : Text -> Text -> Text -> Text -> Text -> Plan := fun (name goal file key verb : Text) => pair name (pair goal (pair file (pair key verb)))
+def helperPlan : Plan := plan (lawName eqHelper) helpersGoal "test/m1/helpers.c" "kernel/goals/m1/helperLaw.goal" "c"
+def dividePlan : Plan := plan (lawName divHelper) divideGoal "test/m2/divide.c" "kernel/goals/m2/divideLaw.goal" "flow"
+def proofName : Plan -> Text := fun (p : Plan) => first p
+def proofGoal : Plan -> Text := fun (p : Plan) => first (second p)
+def proofPath : Plan -> Text := fun (p : Plan) => first (second (second p))
+def goalPath : Plan -> Text := fun (p : Plan) => first (second (second (second p)))
+def verb : Plan -> Text := fun (p : Plan) => second (second (second (second p)))
+def selection : Text -> Option (List Producer) := fun (s : Text) => boolIf (textEq s "--all") (some [errand, notary]) (boolIf (textEq s "errand") (some [errand]) (boolIf (textEq s "notary") (some [notary]) none))

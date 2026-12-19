@@ -1,0 +1,33 @@
+import "extract.lang"
+
+-- Only a normally exited command has an exit status and a complete pair of streams.
+def Capture : Type 0 := Prod Nat (Prod Bytes Bytes)
+def captureResult : ProcResult -> Option Capture := fun (r : ProcResult) => fold (fun (n : Nat) (out err : Bytes) => some (pair n (pair out err))) (fun (_ : Nat) (_ _ : Bytes) => missing Capture) (fun (_ : FsErr) => missing Capture) (fun (_ _ : Bytes) => missing Capture) (missing Capture) r
+def failureKind : ProcResult -> Text := fun (r : ProcResult) => fold (fun (_ : Nat) (_ _ : Bytes) => "exited") (fun (n : Nat) (_ _ : Bytes) => "signal {intToText (natToInt n)}") (fun (_ : FsErr) => "spawn failed") (fun (_ _ : Bytes) => "timeout") "output over cap" r
+
+def Action : Type 0 := Script ExitCode
+def Next : Type 0 := Unit -> Action
+def done : ExitCode -> Action := fun (n : ExitCode) => scriptPure ExitCode n
+def onInterrupt : Interrupt -> Action := fun (_ : Interrupt) => exit ExitCode (exitCodeOf 130)
+def report : Text -> Next -> Action := fun (line : Text) (next : Next) => scriptBind (Result StdioErr Unit) ExitCode (writeStdout (textToBytes "{line}\n")) (resultCase StdioErr Unit Action (fun (_ : StdioErr) => done (exitCodeOf 2)) next)
+def message : Text -> ExitCode -> Action := fun (line : Text) (code : ExitCode) => report line (fun (_ : Unit) => done code)
+def stop : Text -> Action := fun (s : Text) => message "BLOCK {s}" (exitCodeOf 1)
+def require : Bool -> Text -> Next -> Action := fun (b : Bool) (label : Text) (k : Next) => boolIf b k (fun (_ : Unit) => stop label) unit
+def asPath : Text -> (FsPath -> Action) -> Action := fun (s : Text) (k : FsPath -> Action) => option (stop "invalid path {s}") k (fsPath (textToBytes s))
+def asText : Text -> Bytes -> (Text -> Action) -> Action := fun (label : Text) (b : Bytes) (k : Text -> Action) => resultCase Utf8Err Text Action (fun (_ : Utf8Err) => stop "{label} is not UTF-8") k (bytesDecodeUtf8 b)
+def readFile : Text -> Nat -> (Bytes -> Action) -> Action := fun (s : Text) (cap : Nat) (k : Bytes -> Action) => asPath s (fun (p : FsPath) => scriptBind (Result FsErr FsStat) ExitCode (fsStat p false) (resultCase FsErr FsStat Action (fun (_ : FsErr) => stop "stat {s}") (fun (st : FsStat) => require (fold true false false false (fsStatKind st)) "expected a regular file {s}" (fun (_ : Unit) => scriptBind (Capped FsErr Bytes) ExitCode (fsRead p cap) (fun (r : Capped FsErr Bytes) => fold k (stop "file over cap {s}") (fun (_ : FsErr) => stop "read {s}") r)))))
+def readText : Text -> (Text -> Action) -> Action := fun (s : Text) (k : Text -> Action) => readFile s 131072 (fun (b : Bytes) => asText s b k)
+def pinned : Text -> Text -> (Bytes -> Action) -> Action := fun (path pin : Text) (k : Bytes -> Action) => readFile path 131072 (fun (b : Bytes) => require (textEq (digest b) pin) "pin mismatch {path}" (fun (_ : Unit) => k b))
+def writeFile : Text -> Bytes -> Next -> Action := fun (s : Text) (b : Bytes) (k : Next) => asPath s (fun (p : FsPath) => scriptBind (Result FsErr Unit) ExitCode (fsWrite p b) (resultCase FsErr Unit Action (fun (_ : FsErr) => stop "write {s}") k))
+def writeText : Text -> Text -> Next -> Action := fun (s t : Text) => writeFile s (textToBytes t)
+def here : (Text -> Action) -> Action := fun (k : Text -> Action) => scriptBind (Result FsErr FsPath) ExitCode cwd (resultCase FsErr FsPath Action (fun (_ : FsErr) => stop "working directory") (fun (p : FsPath) => asText "working directory" (fsPathBytes p) k))
+def temporary : (Text -> Action) -> Action := fun (k : Text -> Action) => scriptBind (Result FsErr FsPath) ExitCode fsTempdir (resultCase FsErr FsPath Action (fun (_ : FsErr) => stop "temporary directory") (fun (p : FsPath) => asText "temporary directory" (fsPathBytes p) k))
+
+def child : Bool -> Text -> Text -> List Bytes -> (Capture -> Action) -> Action := fun (isolated : Bool) (label dir : Text) (args : List Bytes) (k : Capture -> Action) => asPath dir (fun (p : FsPath) => option (stop "{label} invalid command") (fun (cmd : CmdSpec) => scriptBind ProcResult ExitCode (procRun (boolIf isolated (cmdClearEnv cmd) cmd) b"") (fun (r : ProcResult) => option (stop "{label} {failureKind r}") k (captureResult r))) (bind (cmdSpec args (durationOf 30000000000) 262144 16384) (cmdWithCwd p)))
+def runChild : Text -> Text -> List Bytes -> (Capture -> Action) -> Action := child false
+def status : Capture -> Int := fun (r : Capture) => natToInt (first r)
+def outBytes : Capture -> Bytes := fun (r : Capture) => first (second r)
+def errBytes : Capture -> Bytes := fun (r : Capture) => second (second r)
+def excerpt : Bytes -> Text := fun (b : Bytes) => resultCase Utf8Err Text Text (fun (_ : Utf8Err) => "binary diagnostic") (fun (s : Text) => textSlice s 0 320) (bytesDecodeUtf8 b)
+def runOK : Text -> Text -> List Bytes -> (Bytes -> Action) -> Action := fun (label dir : Text) (args : List Bytes) (k : Bytes -> Action) => runChild label dir args (fun (r : Capture) => require (intEq (status r) 0) "{label} exit {intToText (status r)} {excerpt (errBytes r)} {excerpt (outBytes r)}" (fun (_ : Unit) => k (outBytes r)))
+def quiet : Text -> Text -> List Bytes -> Next -> Action := fun (label dir : Text) (args : List Bytes) (k : Next) => runOK label dir args (fun (_ : Bytes) => k unit)

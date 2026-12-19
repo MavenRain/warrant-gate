@@ -1,0 +1,38 @@
+import "registry.lang"
+
+def every : List Bool -> Bool := fun (xs : List Bool) => fold (fun (b rest : Bool) => boolAnd b rest) true xs
+def has : Text -> Text -> Bool := fun (needle hay : Text) => option false (fun (_ : Nat) => true) (textFind needle hay)
+def missing : (A : Type 0) -> Option A := fun (A : Type 0) => none
+def item : List Text -> Nat -> Text := fun (xs : List Text) (n : Nat) => option "" (fun (t : Text) => t) (listGet xs n)
+def once : Text -> Text -> Bool := fun (needle s : Text) => intEq (natToInt (listLen (textSplit needle s))) 2
+def proofOK : Text -> Text -> Bool := fun (name line : Text) => textStartsWith "PROVED {name} theorem=" line
+def digest : Bytes -> Text := fun (b : Bytes) => hexEncode (sha256ToBytes (sha256 b))
+
+-- Accept the exact three-line function form for the pilots. Preserve the return
+-- expression byte for byte. Let Warrant decide what that expression means.
+def prefix : Subject -> Text := fun (s : Subject) => "{signature s} \{\n"
+def returnOnly : Text -> Bool := fun (line : Text) => every [textStartsWith "  return " line, textEndsWith ";" line, once ";" line, boolNot (has "\{" line), boolNot (has "}" line), boolNot (has "#" line), boolNot (has "\\" line), boolNot (has "/*" line), boolNot (has "//" line)]
+def grab : Subject -> Text -> Option Text := fun (s : Subject) (tail : Text) => (fun (line : Text) => boolIf (boolAnd (returnOnly line) (textStartsWith "{line}\n}\n" tail)) (some "{prefix s}{line}\n}\n") (missing Text)) (item (textSplit "\n" tail) 0)
+-- Detect extra declarations even with changed whitespace. Never feed the
+-- compact form to the prover or use it as the identity of a definition.
+def compact : Text -> Text := fun (src : Text) => textReplace "\r" "" (textReplace "\n" "" (textReplace "\t" "" (textReplace " " "" src)))
+def uniqueDecl : Subject -> Text -> Bool := fun (s : Subject) (src : Text) => once "uint64_t{symbol s}(" (compact src)
+def extract : Subject -> Text -> Option Text := fun (s : Subject) (src : Text) => (fun (parts : List Text) => boolIf (every [intEq (natToInt (listLen parts)) 2, textEndsWith "\n" (item parts 0), boolNot (has "#define {symbol s}" src), uniqueDecl s src]) (grab s (item parts 1)) (missing Text)) (textSplit (prefix s) (textConcat "\n" src))
+def inWriter : Subject -> Text -> Text -> Bool := fun (s : Subject) (writer body : Text) => every [uniqueDecl s writer, once (textConcat "\"\\n" (textConcat (textReplace "\n" "\\n" body) "\"")) writer]
+
+-- Native replay must agree on the complete result line, including the expected goal.
+def firstLine : Text -> Text := fun (s : Text) => item (textSplit "\n" s) 0
+def pinField : Text -> Text -> Bool := fun (key word : Text) => (fun (h : Text) => every [textStartsWith key word, intEq (natToInt (textLen h)) 64, option false (fun (b : Bytes) => textEq (hexEncode b) h) (hexDecode h)]) (textSlice word (textLen key) (textLen word))
+def validReceipt : Text -> Text -> Text -> Bool := fun (name goal line : Text) => (fun (xs : List Text) => every [proofOK name line, intEq (natToInt (listLen xs)) 6, pinField "theorem=" (item xs 2), textEq (item xs 3) "goal={goal}", pinField "assumptions=" (item xs 4), pinField "dependencies=" (item xs 5)]) (textSplit " " line)
+def sameProof : Text -> Text -> Text -> Text -> Bool := fun (name goal proved replay : Text) => boolAnd (validReceipt name goal (firstLine proved)) (textEq (firstLine proved) (firstLine replay))
+
+def field : Json -> Text -> Json := fun (j : Json) (key : Text) => option jsonNull (fun (x : Json) => x) (jsonField j key)
+def number : Json -> Text -> Int := fun (j : Json) (key : Text) => option -1 (fun (i : Int) => i) (jsonAsInt (field j key))
+def stringField : Json -> Text -> Text := fun (j : Json) (key : Text) => option "" (fun (s : Text) => s) (jsonAsText (field j key))
+def progress : Int -> Json -> Bool := fun (n : Int) (j : Json) => (fun (c : Json) => every [textEq (stringField j "schema") "warrant-check-v1", textEq (stringField j "status") "CHECKED", option false (fun (b : Bool) => b) (jsonAsBool (field j "ok")), option false (fun (xs : List Json) => intEq (natToInt (listLen xs)) 0) (jsonAsArray (field j "diagnostics")), intLe n (number c "typed"), intEq (number c "typed") (number c "parsed"), intEq (number c "laws_discharged") n]) (field j "counts")
+def checkedLaw : Int -> Text -> Bool := fun (n : Int) (out : Text) => resultCase JsonErr Json Bool (fun (_ : JsonErr) => false) (progress n) (jsonParse out)
+
+-- Warrant expands this macro with the pinned stdint.h. The surrounding
+-- translation unit has to select the very same body under TinyCC.
+def activeDefinition : Subject -> Text -> Text -> Bool := fun (s : Subject) (body cpp : Text) => option false (textEq (textReplace "UINT64_MAX" "18446744073709551615ULL" body)) (extract s cpp)
+def otherCopyOK : Subject -> Text -> Text -> Bool := fun (s : Subject) (body other : Text) => boolOr (boolNot (has (symbol s) other)) (option false (textEq body) (extract s other))
