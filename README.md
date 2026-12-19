@@ -2,8 +2,10 @@
 
 A local check of five C functions used by Errand and Notary. The manual
 command is strict. Each consumer also reports its own result at the end
-of `make check`. The gate uses working files and existing compiler binaries.
-It installs no hooks and uses neither a Git index nor a cached verdict.
+of `make check`. Use `make check-required` before submitting a local change
+to enforce the affected checks. All three paths use working files and
+local compiler binaries. Only change selection reads Git. There are no
+hooks to install and no cached verdicts.
 
 ## Run it
 
@@ -53,6 +55,63 @@ select a different checkout, so the launcher skips it.
 Both warnings leave a successful consumer check successful. Ordinary
 failures still stop the recipe before the advisory. `make build` in the
 consumers has no Warrant dependency.
+
+## Required checks for pending changes
+
+Run `make check-required` in the consumer you are changing. It first runs
+that consumer's full `make check`, including its advisory. An ordinary
+failure stops there. After success, the recipe runs the current
+[Errand source](required.lang) with a mandatory exit status. A warning or
+even a successful advisory cannot discharge this separate check.
+
+The same target in `warrant-gate` runs just the selection and enforcement
+step. Use it to diagnose a failure or check a change to the gate itself.
+All required targets run the sibling Errand `build/langc` they check
+for freshness. The gate's `LANGC` build override has no effect on this
+step. Both entry points inspect **all four sibling checkouts**. If both
+consumers need their ordinary suites, run the target in each one.
+Keep the siblings and the pinned host ready as described below. Rebuild
+changed compilers with `make build` in their own roots first.
+
+The [selector](selection.lang) compares each Git working tree and index
+with its own current `HEAD`. It includes staged and unstaged changes and
+nonignored untracked files. It reads NUL-delimited names with rename
+detection off, so a move includes the old path and the new one. It does
+not compare committed branches or watch ignored build artifacts for
+changes. The following rules combine across roots. A joint selection
+checks both emitters byte for byte before proving the shared functions.
+
+| Pending change | Required selection |
+|---|---|
+| Either `src/c99.c` or a shared IR fixture from the registry | Errand and Notary |
+| Errand `src/run/cmd_proc.c` or gate `laws/deadline.lang` | Errand |
+| Other consumer files under `src/`, `domain/`, `gen/`, `vendor/`, or the root `Makefile` or `PIN` | Both for Errand, which hosts the gate. Notary for Notary |
+| Notary `docs/openapi.yaml`, `llms.txt` or `.well-known/ai-donate.json` (embedded assets) | Notary |
+| Other gate or Warrant changes except the root `README.md`, including proof inputs, profiles and tools | Errand and Notary |
+| Other changes such as an edit to a consumer guide | Unaffected |
+
+`UNAFFECTED working tree` exits zero without a proof. For affected inputs,
+`REQUIRED` names the producers. Only the strict check and a stable second
+inspection can produce the final `VERIFIED working tree` line. Look for
+that line and a zero exit. The regular strict CLI and the advisory retain
+their own output and exit contracts. Run the strict CLI for an unconditional
+check, including after a commit.
+
+The required path fails on a missing or linked sibling, invalid Git root,
+hidden index entries, conflicts, mixed staged and unstaged versions of
+one path, and incomplete or ambiguous discovery. Resolve partial staging
+before retrying. Git runs without inherited repository or index overrides.
+The gate queries `make -q -f Makefile build/langc` for the selected
+producers and the Errand host. Warrant uses its pinned executable and build
+inputs. A stale build, missing required tool, failed proof, timeout or
+inconclusive result blocks success.
+
+**The proof covers working files only.** It cannot certify a different Git
+index or a later commit. The gate compares the heads, visible index paths,
+status records, changed input hashes and Errand host before and after
+the run. The strict check also rechecks direct inputs and pins. This
+assumes stable trusted checkouts, ordinary Git tracking and accurate
+Make prerequisites and timestamps. It gives no atomic snapshot.
 
 ## Dependencies
 
@@ -139,3 +198,9 @@ regular language test suites.
   and output for consumer failure, unavailable tools, a malformed IR
   input and a restored input. The real compilers and strict gate run
   against the private fixtures.
+- [required-tests.lang](required-tests.lang) checks the selection and
+  result laws. [The integration suite](required-fixtures.lang) uses
+  temporary local clones, fresh consumer builds and the pinned Warrant
+  files. It exercises both consumer recipes with isolated prerequisites.
+  It needs Git, the host toolchain and the current `check-required`
+  recipes in both working checkouts.

@@ -1,0 +1,58 @@
+import "registry.lang"
+import "extract.lang"
+import "advisory.lang"
+
+-- Four independent Git roots. A demand covers neither, one or both producers.
+def Checkout : Type 0 := Sum Producer (Sum Unit Unit)
+def consumer : Producer -> Checkout := fun (p : Producer) => inl p
+def gateCheckout : Checkout := inr (inl unit)
+def warrantCheckout : Checkout := inr (inr unit)
+def directory : Checkout -> Text := fun (c : Checkout) => either repo (either (fun (_ : Unit) => "warrant-gate") (fun (_ : Unit) => "warrant-lang")) c
+def checkouts : List Checkout := [consumer errand, consumer notary, gateCheckout, warrantCheckout]
+
+def Demand : Type 0 := Option (Sum Producer Unit)
+def unaffected : Demand := none
+def one : Producer -> Demand := fun (p : Producer) => some (inl p)
+def joint : Demand := some (inr unit)
+def noProducers : List Producer := nil
+def producers : Demand -> List Producer := fun (d : Demand) => option noProducers (either (fun (p : Producer) => ([p])) (fun (_ : Unit) => ([errand, notary]))) d
+def addProducer : Producer -> Demand -> Demand := fun (p : Producer) (d : Demand) => option (one p) (either (fun (q : Producer) => boolIf (textEq (repo p) (repo q)) (one p) joint) (fun (_ : Unit) => joint)) d
+def combine : Demand -> Demand -> Demand := fun (a b : Demand) => option b (either (fun (p : Producer) => addProducer p b) (fun (_ : Unit) => joint)) a
+def selectedNames : Demand -> Text := fun (d : Demand) => textJoin " + " (map selector (producers d))
+def selectionLine : Demand -> Text := fun (d : Demand) => option "UNAFFECTED working tree (no Warrant check required)" (fun (_ : Sum Producer Unit) => "REQUIRED working tree {selectedNames d}") d
+
+-- Compare both outputs on a shared writer or fixture edit. Errand also
+-- runs this check, so its compiler inputs can affect both producers.
+def matchesAny : (Text -> Bool) -> List Text -> Bool := fun (matches : Text -> Bool) (xs : List Text) => fold (fun (x : Text) (rest : Bool) => boolOr (matches x) rest) false xs
+def commonFiles : List Text := cons generatorFile (map (fun (s : Subject) => originPath (sourceOf s)) shared)
+def compilerInput : Producer -> Text -> Bool := fun (p : Producer) (path : Text) => boolOr (matchesAny (fun (dir : Text) => textStartsWith dir path) ["src/", "gen/", "domain/", "vendor/"]) (matchesAny (textEq path) (listAppend ["Makefile", "PIN"] (boolIf (isErrand p) nil ["docs/openapi.yaml", "llms.txt", ".well-known/ai-donate.json"])))
+def consumerImpact : Producer -> Text -> Demand := fun (p : Producer) (path : Text) => boolIf (matchesAny (textEq path) commonFiles) joint (boolIf (boolAnd (isErrand p) (textEq path (originPath (sourceOf deadline)))) (one errand) (boolIf (compilerInput p path) (boolIf (isErrand p) joint (one p)) unaffected))
+def fileImpact : Checkout -> Text -> Demand := fun (c : Checkout) (path : Text) => boolIf (textEq path "README.md") unaffected (either (fun (p : Producer) => consumerImpact p path) (either (fun (_ : Unit) => boolIf (textEq path "laws/deadline.lang") (one errand) joint) (fun (_ : Unit) => joint)) c)
+def impact : Checkout -> FsPath -> Demand := fun (c : Checkout) (path : FsPath) => option joint (fileImpact c) (bytesToText (fsPathBytes path))
+
+-- --show-prefix must be empty. Never accept an enclosing repository.
+def validOid : Text -> Bool := fun (s : Text) => (fun (n : Int) => boolAnd (boolOr (intEq n 40) (intEq n 64)) (option false (fun (b : Bytes) => textEq (hexEncode b) s) (hexDecode s))) (natToInt (textLen s))
+def checkoutHead : Text -> Bool := fun (s : Text) => (fun (id : Text) => boolAnd (validOid id) (textEq s "true\n\n{id}\n")) (item (textSplit "\n" s) 2)
+
+-- Porcelain paths may contain whitespace, including newlines. Reject an
+-- incomplete frame or a decoding failure, even at the end of the output.
+def splitRecords : Text -> Text -> Option (List Text) := fun (s z : Text) => boolIf (every [textEndsWith z s, boolNot (textStartsWith z s), boolNot (has (textConcat z z) s)]) (some (textSplit z s)) (missing (List Text))
+def records : Bytes -> Option (List Text) := fun (b : Bytes) => bind (bytesToText b) (fun (s : Text) => bind (bytesToText b"\x00") (splitRecords s))
+def visibleRow : Text -> Bool := fun (s : Text) => boolOr (textEq s "") (boolAnd (textStartsWith "H " s) (intLt 2 (natToInt (textLen s))))
+def visibleIndex : Bytes -> Bool := fun (b : Bytes) => option false (fun (xs : List Text) => every (map visibleRow xs)) (records b)
+
+-- Single-sided changes and additions only. A combined index and worktree
+-- edit, an unresolved merge or any unfamiliar record needs attention.
+-- Retain the existing affected files for a second content comparison.
+def Changes : Type 0 := Prod Demand (List FsPath)
+def clean : Changes := pair unaffected nil
+def supported : Text -> Bool := fun (xy : Text) => matchesAny (textEq xy) [" M", " D", " T", " A", "M ", "A ", "D ", "T ", "??"]
+def includeFile : Text -> FsPath -> Demand -> Changes -> Changes := fun (xy : Text) (f : FsPath) (d : Demand) (rest : Changes) => pair (combine d (first rest)) (boolIf (has "D" xy) (second rest) (option (second rest) (fun (_ : Sum Producer Unit) => cons f (second rest)) d))
+def change : Checkout -> Text -> Changes -> Option Changes := fun (c : Checkout) (row : Text) (rest : Changes) => (fun (xy : Text) => boolIf (every [supported xy, textEq (textSlice row 2 3) " ", intLt 3 (natToInt (textLen row))]) (bind (fsPath (textToBytes (textSlice row 3 (textLen row)))) (fun (f : FsPath) => some (includeFile xy f (impact c f) rest))) (missing Changes)) (textSlice row 0 2)
+def mergeRow : Checkout -> Text -> Option Changes -> Option Changes := fun (c : Checkout) (row : Text) (rest : Option Changes) => boolIf (textEq row "") rest (bind rest (change c row))
+-- A staged deletion followed by an untracked replacement uses two
+-- records for the same name. The single empty terminator is also unique.
+def noNames : Map Text Unit := mapEmpty
+def distinctPaths : List Text -> Bool := fun (rows : List Text) => intEq (natToInt (listLen rows)) (natToInt (mapSize (fold (fun (row : Text) (names : Map Text Unit) => mapInsert names (textSlice row 3 (textLen row)) unit) noNames rows)))
+def changes : Checkout -> Bytes -> Option Changes := fun (c : Checkout) (b : Bytes) => boolIf (bytesEq b b"") (some clean) (bind (records b) (fun (rows : List Text) => boolIf (distinctPaths rows) (fold (mergeRow c) (some clean) rows) (missing Changes)))
+def scan : Checkout -> Bytes -> Option Demand := fun (c : Checkout) (b : Bytes) => bind (changes c b) (fun (v : Changes) => some (first v))

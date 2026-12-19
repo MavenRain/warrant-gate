@@ -1,0 +1,47 @@
+import "registry.lang"
+import "extract.lang"
+import "io.lang"
+import "verify.lang"
+import "advisory.lang"
+import "selection.lang"
+
+def validCaller : FsPath -> List Bytes -> Bool := fun (path : FsPath) (args : List Bytes) => boolIf (intEq (natToInt (listLen args)) 0) (bytesEq (fsPathName path) (textToBytes (directory gateCheckout))) (option false (fun (_ : Producer) => true) (caller path args))
+def probeOK : Capture -> Bool := fun (r : Capture) => boolAnd (intEq (status r) 0) (bytesEq (errBytes r) b"")
+def toolsFor : Demand -> List Producer := fun (d : Demand) => option noProducers (fun (_ : Sum Producer Unit) => producers (addProducer errand d)) d
+
+def Snapshot : Type 0 := Prod Demand Sha256Digest
+def snapshot : Demand -> Bytes -> Snapshot := fun (d : Demand) (b : Bytes) => pair d (sha256 b)
+def stable : Snapshot -> Snapshot -> Bool := fun (a b : Snapshot) => boolAnd (textEq (selectedNames (first a)) (selectedNames (first b))) (bytesEq (sha256ToBytes (second a)) (sha256ToBytes (second b)))
+def checkoutStamp : Demand -> Bytes -> Bytes -> Bytes -> Bytes -> Snapshot := fun (d : Demand) (head index rows contents : Bytes) => snapshot d (textToBytes "{digest head}{digest index}{digest rows}{digest contents}")
+def joinStamps : Snapshot -> Snapshot -> Snapshot := fun (a b : Snapshot) => snapshot (combine (first a) (first b)) (bytesConcat (sha256ToBytes (second a)) (sha256ToBytes (second b)))
+def verifiedLine : Demand -> Option Text := fun (d : Demand) => bind d (fun (_ : Sum Producer Unit) => some "VERIFIED working tree {selectedNames d} {strictSummary (producers d)}")
+
+-- No ambient Git directory or alternate index. A warning, incomplete
+-- stream or nonzero exit cannot be treated as an empty change set.
+def gitArgs : List Bytes := [b"/usr/bin/git", b"--no-optional-locks", b"-c", b"core.fsmonitor=false", b"-c", b"core.untrackedCache=false"]
+def headArgs : List Bytes := [b"rev-parse", b"--is-inside-work-tree", b"--show-prefix", b"--verify", b"HEAD"]
+def statusArgs : List Bytes := [b"status", b"--porcelain=v1", b"-z", b"--untracked-files=all", b"--no-renames", b"--ignore-submodules=none"]
+def indexArgs : List Bytes := [b"ls-files", b"-v", b"-z"]
+def probe : Bool -> Text -> Text -> List Bytes -> (Bytes -> Action) -> Action := fun (isolated : Bool) (label dir : Text) (args : List Bytes) (k : Bytes -> Action) => child isolated label dir args (fun (r : Capture) => require (probeOK r) "{label} exit {intToText (status r)} {excerpt (errBytes r)}" (fun (_ : Unit) => k (outBytes r)))
+def git : Text -> List Bytes -> (Bytes -> Action) -> Action := fun (dir : Text) (args : List Bytes) => probe true "Git in {dir}" dir (listAppend gitArgs args)
+-- Errand hosts the check even for a Notary-only change. Prefix each
+-- relative name so a file named "-" cannot tell shasum to read stdin.
+def stampFiles : Checkout -> List FsPath -> List FsPath := fun (c : Checkout) (files : List FsPath) => boolIf (textEq (directory c) (repo errand)) (cons (fsPathOf b"build/langc") files) files
+def hashArg : FsPath -> Bytes := fun (f : FsPath) => bytesConcat b"./" (fsPathBytes f)
+def fileStamp : Text -> List FsPath -> (Bytes -> Action) -> Action := fun (dir : Text) (files : List FsPath) (k : Bytes -> Action) => boolIf (intEq (natToInt (listLen files)) 0) (fun (_ : Unit) => k b"") (fun (_ : Unit) => probe true "hash changed files in {dir}" dir (listAppend [b"/usr/bin/shasum", b"-a", b"256", b"--"] (map hashArg files)) (fun (out : Bytes) => require (boolNot (bytesEq out b"")) "empty file stamp in {dir}" (fun (_ : Unit) => k out))) unit
+
+def CheckoutStep : Type 0 := (Snapshot -> Action) -> Action
+def inspectChanges : Checkout -> Text -> Bytes -> Bytes -> CheckoutStep := fun (c : Checkout) (dir : Text) (head index : Bytes) (k : Snapshot -> Action) => git dir statusArgs (fun (out : Bytes) => option (stop "{directory c} ambiguous status (check for mixed edits, conflicts or invalid paths)") (fun (v : Changes) => fileStamp dir (stampFiles c (second v)) (fun (body : Bytes) => k (checkoutStamp (first v) head index out body))) (changes c out))
+def inspectGit : Checkout -> Text -> CheckoutStep := fun (c : Checkout) (dir : Text) (k : Snapshot -> Action) => git dir headArgs (fun (head : Bytes) => asText dir head (fun (s : Text) => require (checkoutHead s) "expected a Git root at {dir}" (fun (_ : Unit) => git dir indexArgs (fun (index : Bytes) => require (visibleIndex index) "{directory c} hidden, unmerged or unreadable index entries" (fun (_ : Unit) => inspectChanges c dir head index k)))))
+def inspectCheckout : Text -> Checkout -> CheckoutStep := fun (base : Text) (c : Checkout) (k : Snapshot -> Action) => (fun (dir : Text) => asPath dir (fun (path : FsPath) => whenKind path false isDirKind (inspectGit c dir k) (stop "expected a sibling directory {dir}"))) "{base}/{directory c}"
+def workspace : Text -> CheckoutStep := fun (base : Text) => fold (fun (c : Checkout) (rest : CheckoutStep) (k : Snapshot -> Action) => inspectCheckout base c (fun (a : Snapshot) => rest (fun (b : Snapshot) => k (joinStamps a b)))) (fun (k : Snapshot -> Action) => k (snapshot unaffected b"")) checkouts
+
+-- Query the selected producers and the Errand host. Warrant is bound by
+-- the strict driver's executable lock, profile and build input manifest.
+def makeQuery : List Bytes := [b"/usr/bin/env", b"-u", b"MAKEFLAGS", b"-u", b"MFLAGS", b"-u", b"MAKEFILES", b"-u", b"GNUMAKEFLAGS", b"/usr/bin/make", b"--no-print-directory", b"-q", b"-f", b"Makefile", b"build/langc"]
+def fresh : Text -> Producer -> Next -> Action := fun (base : Text) (p : Producer) (k : Next) => probe false "{repo p} compiler stale or unavailable (run make build)" "{base}/{repo p}" makeQuery (fun (out : Bytes) => require (bytesEq out b"") "unexpected compiler query output in {repo p}" k)
+def toolsReady : Text -> Demand -> Next -> Action := fun (base : Text) (d : Demand) (k : Next) => fold (fun (p : Producer) (rest : Next) (_ : Unit) => fresh base p rest) k (toolsFor d) unit
+def confirm : Text -> Snapshot -> Text -> Action := fun (base : Text) (before : Snapshot) (line : Text) => toolsReady base (first before) (fun (_ : Unit) => workspace base (fun (after : Snapshot) => require (stable before after) "working tree or selection changed during verification" (fun (_ : Unit) => message line (exitCodeOf 0))))
+def enforceChanges : Text -> Snapshot -> Action := fun (base : Text) (before : Snapshot) => (fun (d : Demand) => option (confirm base before (selectionLine d)) (fun (line : Text) => report (selectionLine d) (fun (_ : Unit) => toolsReady base d (fun (_ : Unit) => checkThen "{base}/{directory gateCheckout}" (producers d) (fun (_ : Unit) => confirm base before line)))) (verifiedLine d)) (first before)
+def enforceHere : List Bytes -> Action := fun (args : List Bytes) => scriptBind (Result FsErr FsPath) ExitCode cwd (resultCase FsErr FsPath Action (fun (_ : FsErr) => stop "working directory") (fun (path : FsPath) => boolIf (validCaller path args) (fun (_ : Unit) => asText "workspace" (fsPathBytes (fsPathParent path)) (fun (base : Text) => workspace base (enforceChanges base))) (fun (_ : Unit) => message "Usage: enforce in warrant-gate or enforce NAME in the selected consumer" (exitCodeOf 2)) unit))
+def enforce : Entry := entryOf 33554432 0 (scriptBind (List Bytes) ExitCode argv enforceHere) onInterrupt
