@@ -1,0 +1,33 @@
+import "registry.lang"
+import "extract.lang"
+import "io.lang"
+
+-- Run in the consumer root. Resolve the same sibling that the strict CLI will read.
+def gateDir : FsPath := fsPathOf b"../warrant-gate"
+def selector : Producer -> Text := fun (p : Producer) => boolIf (isErrand p) "errand" "notary"
+def caller : FsPath -> List Bytes -> Option Producer := fun (dir : FsPath) (args : List Bytes) => (fun (matches : Producer -> Bool) => boolIf (matches errand) (some errand) (boolIf (matches notary) (some notary) none)) (fun (p : Producer) => every [bytesEq (fsPathName dir) (textToBytes (repo p)), intEq (natToInt (listLen args)) 1, option false (bytesEq (textToBytes (selector p))) (listGet args 0)])
+def strictArgs : Producer -> List Bytes := fun (p : Producer) => ([b"build/warrant-gate", b"check", textToBytes (selector p)])
+def summaryLine : Producer -> Text := fun (p : Producer) => "PASS {intToText (natToInt (listLen (subjectsFor p)))} functions"
+
+-- A complete check, a failed or incomplete attempt, or an unavailable prerequisite.
+def Advice : Type 0 := Sum Unit (Sum Text Text)
+def passed : Advice := inl unit
+def inconclusive : Text -> Advice := fun (reason : Text) => inr (inl reason)
+def unavailable : Text -> Advice := fun (reason : Text) => inr (inr reason)
+def complete : Producer -> Bytes -> Bool := fun (p : Producer) (out : Bytes) => resultCase Utf8Err Text Bool (fun (_ : Utf8Err) => false) (fun (s : Text) => boolAnd (textEndsWith "\n{summaryLine p}\n" s) (boolNot (has "BLOCK " s))) (bytesDecodeUtf8 out)
+def assess : Producer -> ProcResult -> Advice := fun (p : Producer) (r : ProcResult) => fold (fun (n : Nat) (out _ : Bytes) => boolIf (intEq (natToInt n) 0) (boolIf (complete p out) passed (inconclusive "unexpected output")) (inconclusive "exit {intToText (natToInt n)}")) (fun (_ : Nat) (_ _ : Bytes) => inconclusive (failureKind r)) (fun (_ : FsErr) => unavailable "cannot start gate") (fun (_ _ : Bytes) => inconclusive (failureKind r)) (inconclusive (failureKind r)) r
+
+def notice : Producer -> Advice -> Text := fun (p : Producer) (a : Advice) => (fun (label : Text) => either (fun (_ : Unit) => "{label} {summaryLine p}") (either (fun (why : Text) => "WARNING {label} FAILED or INCONCLUSIVE ({why}). Run build/warrant-gate check {selector p} in ../warrant-gate.") (fun (why : Text) => "WARNING {label} UNAVAILABLE ({why}). See the build instructions in README.md.")) a) "Warrant {selector p} advisory"
+def announce : Producer -> Advice -> Action := fun (p : Producer) (a : Advice) => message (notice p a) (exitCodeOf 0)
+def attempt : Producer -> Action := fun (p : Producer) => option (announce p (unavailable "invalid command")) (fun (cmd : CmdSpec) => scriptBind ProcResult ExitCode (procRun cmd b"") (fun (r : ProcResult) => announce p (assess p r))) (bind (cmdSpec (strictArgs p) (durationOf 120000000000) 16384 16384) (cmdWithCwd gateDir))
+
+-- Continue only for the accepted kind of entry. A stat error gives the absent action too.
+def isFileKind : FsKind -> Bool := fun (k : FsKind) => fold true false false false k
+def isDirKind : FsKind -> Bool := fun (k : FsKind) => fold false true false false k
+def whenKind : FsPath -> Bool -> (FsKind -> Bool) -> Action -> Action -> Action := fun (path : FsPath) (follow : Bool) (accept : FsKind -> Bool) (next absent : Action) => scriptBind (Result FsErr FsStat) ExitCode (fsStat path follow) (resultCase FsErr FsStat Action (fun (_ : FsErr) => absent) (fun (s : FsStat) => boolIf (accept (fsStatKind s)) next absent))
+
+-- A linked gate directory can point at another set of siblings.
+def ready : Producer -> Action := fun (p : Producer) => whenKind (fsPathOf b"../warrant-lang/build/langc") true isFileKind (attempt p) (announce p (unavailable "missing Warrant"))
+def advise : Producer -> Action := fun (p : Producer) => whenKind gateDir false isDirKind (ready p) (announce p (unavailable "expected a sibling warrant-gate directory"))
+def fromConsumer : List Bytes -> Action := fun (args : List Bytes) => (fun (wrong : Action) => scriptBind (Result FsErr FsPath) ExitCode cwd (resultCase FsErr FsPath Action (fun (_ : FsErr) => wrong) (fun (dir : FsPath) => option wrong advise (caller dir args)))) (message "WARNING Warrant advisory UNAVAILABLE (expected the selected consumer root)." (exitCodeOf 0))
+def advisory : Entry := entryOf 32768 0 (scriptBind (List Bytes) ExitCode argv fromConsumer) onInterrupt

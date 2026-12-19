@@ -1,0 +1,48 @@
+import "registry.lang"
+import "extract.lang"
+import "io.lang"
+import "verify.lang"
+import "cli-tests.lang"
+import "advisory.lang"
+
+-- Only a named sibling may ask for its own check.
+def lawCaller : Path (List (Option Producer)) [caller (fsPathOf b"/src/errand-lang") [b"errand"], caller (fsPathOf b"/src/notary-lang") [b"notary"], caller (fsPathOf b"/src/notary-lang") [b"errand"], caller (fsPathOf b"/src/other-errand-lang") [b"errand"], caller (fsPathOf b"/src/errand-lang") [b"--all"], caller (fsPathOf b"/src/errand-lang") [b"errand", b"notary"]] [some errand, some notary, none, none, none, none] := refl
+def lawInvocation : Path (Prod FsPath (Prod (List Bytes) (List Bytes))) (pair gateDir (pair (strictArgs errand) (strictArgs notary))) (pair (fsPathOf b"../warrant-gate") (pair [b"build/warrant-gate", b"check", b"errand"] [b"build/warrant-gate", b"check", b"notary"])) := refl
+def lawKinds : Path (Prod (List Bool) (List Bool)) (pair (map isFileKind [fsKindFile, fsKindDir, fsKindLink, fsKindOther]) (map isDirKind [fsKindFile, fsKindDir, fsKindLink, fsKindOther])) (pair [true, false, false, false] [false, true, false, false]) := refl
+
+-- A summary alone cannot override a process failure. A zero exit alone is insufficient.
+def goodErrand : Bytes := b"CHECKED deadlineLaw\nPASS 5 functions\n"
+def goodNotary : Bytes := b"PROVED divideLaw\nPASS 4 functions\n"
+def lawResults : Path (List Advice) [assess errand (procExited 0 goodErrand b""), assess notary (procExited 0 goodNotary b""), assess errand (procExited 1 goodErrand b""), assess notary (procExited 2 goodNotary b""), assess errand (procExited 0 goodNotary b""), assess notary (procExited 0 goodErrand b"")] [passed, passed, inconclusive "exit 1", inconclusive "exit 2", inconclusive "unexpected output", inconclusive "unexpected output"] := refl
+def lawIncomplete : Path (List Advice) (map (fun (out : Bytes) => assess errand (procExited 0 out b"")) [b"", b"CHECKED deadlineLaw\n", b"BYPASS 5 functions\n", b"PASS 5 functions\nmore\n", b"BLOCK error\nPASS 5 functions\n"]) [inconclusive "unexpected output", inconclusive "unexpected output", inconclusive "unexpected output", inconclusive "unexpected output", inconclusive "unexpected output"] := refl
+def lawAbnormal : Path (List Advice) (map (assess errand) [procSpawnFailed fsNotFound, procSignaled 9 goodErrand b"", procTimedOut goodErrand b"", procOver]) [unavailable "cannot start gate", inconclusive "signal 9", inconclusive "timeout", inconclusive "output over cap"] := refl
+def lawMessages : Path (List Text) [notice errand passed, notice notary (inconclusive "exit 1"), notice errand (unavailable "missing Warrant")] ["Warrant errand advisory PASS 5 functions", "WARNING Warrant notary advisory FAILED or INCONCLUSIVE (exit 1). Run build/warrant-gate check notary in ../warrant-gate.", "WARNING Warrant errand advisory UNAVAILABLE (missing Warrant). See the build instructions in README.md."] := refl
+
+-- Isolate build prerequisites, keeping the actual check recipe in order.
+def isolatedMake : Text -> Text := fun (s : Text) => textJoin "\n" (map (fun (line : Text) => boolIf (textStartsWith "check: " line) "check:" line) (textSplit "\n" s))
+def checkStderr : (Text -> Bool) -> Capture -> Bool := fun (accept : Text -> Bool) (r : Capture) => resultCase Utf8Err Text Bool (fun (_ : Utf8Err) => false) accept (bytesDecodeUtf8 (errBytes r))
+def noPassOnStderr : Capture -> Bool := checkStderr (fun (s : Text) => boolNot (has "PASS " s))
+def recipeOK : Text -> Capture -> Bool := fun (want : Text) (r : Capture) => every [intEq (status r) 0, bytesEq (outBytes r) (textToBytes "{want}\n"), noPassOnStderr r]
+def rejectedInput : Producer -> Capture -> Bool := fun (p : Producer) (r : Capture) => boolAnd (controlFailed "BLOCK {repo p} emit {natops}" r) (noPassOnStderr r)
+def lawIsolate : Path Text (isolatedMake "check: early\nother: late\ncheck: build/langc\n\tbuild/pathtool\n\t@-advisory\n") "check:\nother: late\ncheck:\n\tbuild/pathtool\n\t@-advisory\n" := refl
+def latePass : Bytes := bytesConcat b"BLOCK errand-lang emit test/ir/natops.lang " (bytesConcat (fold (fun (b : Bytes) => bytesConcat b b) b"x" 9) b"\nPASS 5 functions\n")
+def lawRecipeEvidence : Path (List Bool) (map (recipeOK "warning") [pair 0 (pair b"warning\n" b""), pair 2 (pair b"warning\n" b""), pair 0 (pair b"PASS\nwarning\n" b""), pair 0 (pair b"" b""), pair 0 (pair b"warning\n" latePass)]) [true, false, false, false, false] := refl
+def lawStrictRejection : Path (List Bool) (map (rejectedInput errand) [pair 1 (pair b"BLOCK errand-lang emit test/ir/natops.lang exit 1\n" b""), pair 1 (pair latePass b""), pair 1 (pair b"BLOCK notary-lang emit test/ir/natops.lang exit 1\n" b""), pair 1 (pair b"BLOCK errand-lang emit test/ir/natops.lang exit 1\n" latePass)]) [true, false, false, false] := refl
+def stoppedEarly : Capture -> Bool := fun (r : Capture) => every [intEq (status r) 2, bytesEq (outBytes r) b"", noPassOnStderr r, checkStderr (fun (s : Text) => boolAnd (has "Error 1" s) (boolNot (has "Warrant" s))) r]
+def lawConsumerFailure : Path (List Bool) (map stoppedEarly [pair 2 (pair b"" b"make: Error 1\n"), pair 0 (pair b"" b"make: Error 1\n"), pair 2 (pair b"warning" b"make: Error 1\n"), pair 2 (pair b"" b"other failure"), pair 2 (pair b"" (bytesConcat b"make: Error 1\n" latePass))]) [true, false, false, false, false] := refl
+
+def Step : Type 0 := Next -> Action
+def steps : List Step -> Step := fun (xs : List Step) => fold (fun (one rest : Step) (k : Next) => one (fun (_ : Unit) => rest k)) (fun (k : Next) => k unit) xs
+def localMake : Text -> (Capture -> Action) -> Action := fun (dir : Text) => runChild "consumer check" dir [b"/usr/bin/make", b"--no-print-directory", b"-s", b"check"]
+def observed : Capture -> Text := fun (r : Capture) => "exit {intToText (status r)} {excerpt (outBytes r)} {excerpt (errBytes r)}"
+def lawObserved : Path Text (observed (pair 2 (pair b"out" b"err"))) "exit 2 out err" := refl
+def expectNotice : Text -> Text -> Step := fun (dir want : Text) (k : Next) => localMake dir (fun (r : Capture) => require (recipeOK want r) "expected {want}, got {observed r}" k)
+def consumerFailure : Text -> Step := fun (dir : Text) (k : Next) => localMake dir (fun (r : Capture) => require (stoppedEarly r) "expected pathtool failure, got {observed r}" k)
+def strictFailure : Text -> Producer -> Step := fun (dir : Text) (p : Producer) (k : Next) => runChild "bad input" "{dir}/../warrant-gate" (strictArgs p) (fun (r : Capture) => require (rejectedInput p r) "expected strict rejection of {natops}, got {observed r}" k)
+
+-- Never write through a link. Only the inputs we keep unchanged point to a checkout.
+def fixtureFiles : Text -> Text -> Text -> Step := fun (base dir makefile : Text) => steps [quiet "fixture tools" dir [b"/bin/mkdir", b"-p", b"build", b"test/ir"], writeText "{dir}/Makefile" (isolatedMake makefile), quiet "fixture scripts" dir [b"/usr/bin/touch", b"test/gate.sh", b"test/review.sh"], quiet "compiler" dir (links base ["build/langc"] b"build"), quiet "sources" dir (links base ["src", "examples", "vendor"] b"."), quiet "fronttool" dir [b"/bin/ln", b"-s", b"/usr/bin/true", b"build/fronttool"], quiet "bad pathtool" dir [b"/bin/ln", b"-s", b"/usr/bin/false", b"build/pathtool"]]
+def fixtureTools : Text -> Text -> Producer -> Step := fun (root dir : Text) (p : Producer) => steps [consumerFailure dir, quiet "restore pathtool" dir [b"/bin/ln", b"-sf", b"/usr/bin/true", b"build/pathtool"], expectNotice dir "WARNING Warrant {selector p} advisory UNAVAILABLE (build ../warrant-gate first).", quiet "gate directory" dir [b"/bin/mkdir", b"-p", b"../warrant-gate/build"], quiet "launcher" dir (links root ["build/warrant-advisory"] b"../warrant-gate/build"), expectNotice dir (notice p (unavailable "missing Warrant")), quiet "Warrant" dir (links "{root}/.." ["warrant-lang"] b".."), expectNotice dir (notice p (unavailable "cannot start gate")), quiet "gate" dir (links root ["build/warrant-gate"] b"../warrant-gate/build"), quiet "laws" dir (links root ["laws"] b"../warrant-gate")]
+def exercise : Text -> Producer -> Text -> Text -> Step := fun (root : Text) (p : Producer) (base dir : Text) (k : Next) => readText "{base}/Makefile" (fun (mk : Text) => readText "{base}/{natops}" (fun (original : Text) => steps [fixtureFiles base dir mk, fixtureTools root dir p, writeText "{dir}/{natops}" "def broken\n", strictFailure dir p, expectNotice dir (notice p (inconclusive "exit 1")), writeText "{dir}/{natops}" original, expectNotice dir (notice p passed), report "PASS {repo p} consumer failure, unavailable tools, bad input and restored check"] k))
+def testConsumer : Text -> Producer -> Step := fun (root : Text) (p : Producer) (k : Next) => temporary (fun (dir : Text) => quiet "consumer directory" dir [b"/bin/mkdir", textToBytes (repo p)] (fun (_ : Unit) => exercise root p "{root}/../{repo p}" "{dir}/{repo p}" k))
+def consumerTests : Entry := entryOf 16777216 0 (here (fun (root : Text) => testConsumer root errand (fun (_ : Unit) => testConsumer root notary (fun (_ : Unit) => done (exitCodeOf 0))))) onInterrupt

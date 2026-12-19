@@ -1,9 +1,9 @@
 # warrant-gate
 
-A local, manual check of five C functions used by Errand and Notary.
-The gate runs on the working files and existing compiler binaries. It
-does not install a hook, inspect a Git index, change either consumer,
-or cache a verdict.
+A local check of five C functions used by Errand and Notary. The manual
+command is strict. Each consumer also reports its own result at the end
+of `make check`. The gate uses working files and existing compiler binaries.
+It installs no hooks and uses neither a Git index nor a cached verdict.
 
 ## Run it
 
@@ -29,10 +29,37 @@ describes that step. Treat every nonzero exit as a failed check.
 Ordinary blocks exit 1 and invalid usage exits 2. Interrupts and host
 runtime failures can have other exit codes.
 
+## Advisory checks in Errand and Notary
+
+`make build` here builds both `build/warrant-gate` and
+`build/warrant-advisory`. Use trusted siblings with the names below.
+After all ordinary checks succeed, each consumer's `make check` runs the
+launcher from its own root. The launcher checks the directory name and
+runs the strict command from the adjacent `warrant-gate` directory.
+
+| Consumer | Strict command to diagnose a warning | Successful advisory |
+|---|---|---|
+| Errand | `build/warrant-gate check errand` | `PASS 5 functions` |
+| Notary | `build/warrant-gate check notary` | `PASS 4 functions` |
+
+Only a zero exit and the expected final summary give a pass. For
+`FAILED or INCONCLUSIVE`, run the command above and read the first
+`BLOCK` or host diagnostic. Rebuild a changed compiler and check the pins.
+A signal, a 120-second launcher timeout or more than 16 KiB on either
+stream also prevents a pass. For `UNAVAILABLE`, check the layout, executables
+and build steps below. A symlink in place of the gate directory could
+select a different checkout, so the launcher skips it.
+
+Both warnings leave a successful consumer check successful. Ordinary
+failures still stop the recipe before the advisory. `make build` in the
+consumers has no Warrant dependency.
+
 ## Dependencies
 
 Use built, trusted local checkouts. The tested revisions are Errand
-`226544d`, Notary `091b52f` and Warrant `8585b7c`. The gate expects each
+`226544d`, Notary `091b52f` and Warrant `8585b7c`. The advisory tests
+also need the advisory step in each consumer's `make check` recipe. That
+step is a later change to both consumer Makefiles. The gate expects each
 selected language's `build/langc`. Build the gate with Errand even for
 Notary-only checks. Keep the same TinyCC on `PATH` that Warrant pins.
 
@@ -106,6 +133,9 @@ regular language test suites.
   changed law, duplicate, missing or disabled deadline, conflicting
   `uint64_t` declaration, changed macro and wrapping deadline. The restored
   files must pass.
-
-This is milestone 1. Non-blocking integration, change selection, cached
-reuse and expansion to more repositories are follow-up milestones.
+- [advisory-tests.lang](advisory-tests.lang) checks the launcher and both
+  consumer recipes. It removes build prerequisites from temporary copies
+  of the Makefiles, substitutes ordinary tools and checks the exit status
+  and output for consumer failure, unavailable tools, a malformed IR
+  input and a restored input. The real compilers and strict gate run
+  against the private fixtures.
