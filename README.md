@@ -66,12 +66,13 @@ even a successful advisory cannot discharge this separate check.
 
 The same target in `warrant-gate` runs just the selection and enforcement
 step. Use it to diagnose a failure or check a change to the gate itself.
-All required targets run the sibling Errand `build/langc` they check
-for freshness. The gate's `LANGC` build override has no effect on this
-step. Both entry points inspect **all four sibling checkouts**. If both
-consumers need their ordinary suites, run the target in each one.
-Keep the siblings and the pinned host ready as described below. Rebuild
-changed compilers with `make build` in their own roots first.
+All required targets run the Errand checkout's `build/langc`, which the
+gate checks for freshness on affected selections. The gate's `LANGC`
+build override has no effect on this step. Both entry points inspect **all
+four sibling checkouts**. If both consumers need their ordinary suites, run
+the target in each one. Keep the siblings and the pinned host ready as
+described below. Rebuild changed compilers with `make build` in their own
+roots first.
 
 The [selector](selection.lang) compares each Git working tree and index
 with its own current `HEAD`. It includes staged and unstaged changes and
@@ -99,12 +100,19 @@ check, including after a commit.
 
 The required path fails on a missing or linked sibling, invalid Git root,
 hidden index entries, conflicts, mixed staged and unstaged versions of
-one path, and incomplete or ambiguous discovery. Resolve partial staging
-before retrying. Git runs without inherited repository or index overrides.
-The gate queries `make -q -f Makefile build/langc` for the selected
-producers and the Errand host. Warrant uses its pinned executable and build
-inputs. A stale build, missing required tool, failed proof, timeout or
-inconclusive result blocks success.
+one path, and incomplete or ambiguous discovery. A staged or unstaged
+deletion must leave the path absent on both inspections. An ignored
+replacement, a directory, a dangling symlink or a symlinked parent
+directory there also blocks the check. Resolve partial staging before
+retrying. Git runs without inherited repository or index overrides.
+
+For an affected selection the gate queries `make -q -f Makefile build/langc`
+for each selected producer and the Errand host. It repeats the query
+before reporting success. Errand's process runner hosts Notary checks too.
+Its deadline helper is a proof input for Errand only. A Notary-only check
+still needs a fresh Errand host. Warrant uses its pinned executable and
+build inputs. A stale build, missing required tool, failed proof, timeout
+or inconclusive result blocks success.
 
 **The proof covers working files only.** It cannot certify a different Git
 index or a later commit. The gate compares the heads, visible index paths,
@@ -115,12 +123,23 @@ Make prerequisites and timestamps. It gives no atomic snapshot.
 
 ## Dependencies
 
-Use built, trusted local checkouts. The tested revisions are Errand
-`226544d`, Notary `091b52f` and Warrant `8585b7c`. The advisory tests
-also need the advisory step in each consumer's `make check` recipe. That
-step is a later change to both consumer Makefiles. The gate expects each
-selected language's `build/langc`. Build the gate with Errand even for
-Notary-only checks. Keep the same TinyCC on `PATH` that Warrant pins.
+Use built, trusted local checkouts. The gate tests use Errand `2d780b6`
+and Notary `79c8a68` with the accompanying Makefile changes for build
+freshness, plus Warrant `8585b7c`. Run `make build` in both consumers
+when adopting those changes. The gate expects each selected language's
+`build/langc`. Build the gate with Errand even for Notary-only checks.
+Keep the same TinyCC on `PATH` that Warrant pins.
+
+Both consumer Makefiles record the compiler header names in the ignored
+file `build/langc.headers`. Errand also records BearSSL source and header
+names in `build/bearssl-run/libbearssl.a.inputs`. Missing or changed lists
+force a rebuild, even if a header disappeared or a new file has an old
+timestamp. Editing the Makefile also invalidates generated domain C, the
+linked SQLite objects (`build/probe/sqlite3.o`), Errand's linked BearSSL
+build and Notary's embedded assets. These lists record names only. The
+checks rely on correct timestamps for edits to existing files and a
+consistent toolchain, flags and environment. After changing any of those
+assumptions, use a fresh build directory.
 
 On a fresh checkout, follow the language projects' own build instructions.
 Prepare Warrant with `make build`, `make check-profile` and `make check-pins`
@@ -201,6 +220,7 @@ regular language test suites.
 - [required-tests.lang](required-tests.lang) checks the selection and
   result laws. [The integration suite](required-fixtures.lang) uses
   temporary local clones, fresh consumer builds and the pinned Warrant
-  files. It exercises both consumer recipes with isolated prerequisites.
-  It needs Git, the host toolchain and the current `check-required`
-  recipes in both working checkouts.
+  files. It exercises build-freshness rules, deletion-absence checks and
+  both consumer recipes with isolated prerequisites. It needs Git, the
+  host toolchain, the current `check-required` recipes and the
+  build-freshness Makefile rules in both working checkouts.

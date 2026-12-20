@@ -43,12 +43,17 @@ def visibleIndex : Bytes -> Bool := fun (b : Bytes) => option false (fun (xs : L
 
 -- Single-sided changes and additions only. A combined index and worktree
 -- edit, an unresolved merge or any unfamiliar record needs attention.
--- Retain the existing affected files for a second content comparison.
-def Changes : Type 0 := Prod Demand (List FsPath)
-def clean : Changes := pair unaffected nil
+-- Hash affected files that still exist. A staged or unstaged deletion
+-- can have a hidden file, directory or link, so check absence separately.
+def Changes : Type 0 := Prod Demand (Prod (List FsPath) (List FsPath))
+def changedFiles : Changes -> List FsPath := fun (v : Changes) => first (second v)
+def deletedFiles : Changes -> List FsPath := fun (v : Changes) => second (second v)
+def clean : Changes := pair unaffected (pair nil nil)
 def supported : Text -> Bool := fun (xy : Text) => matchesAny (textEq xy) [" M", " D", " T", " A", "M ", "A ", "D ", "T ", "??"]
-def includeFile : Text -> FsPath -> Demand -> Changes -> Changes := fun (xy : Text) (f : FsPath) (d : Demand) (rest : Changes) => pair (combine d (first rest)) (boolIf (has "D" xy) (second rest) (option (second rest) (fun (_ : Sum Producer Unit) => cons f (second rest)) d))
-def change : Checkout -> Text -> Changes -> Option Changes := fun (c : Checkout) (row : Text) (rest : Changes) => (fun (xy : Text) => boolIf (every [supported xy, textEq (textSlice row 2 3) " ", intLt 3 (natToInt (textLen row))]) (bind (fsPath (textToBytes (textSlice row 3 (textLen row)))) (fun (f : FsPath) => some (includeFile xy f (impact c f) rest))) (missing Changes)) (textSlice row 0 2)
+def includeFile : Text -> FsPath -> Demand -> Changes -> Changes := fun (xy : Text) (f : FsPath) (d : Demand) (rest : Changes) => (fun (files removed : List FsPath) => pair (combine d (first rest)) (pair (boolIf (has "D" xy) files (option files (fun (_ : Sum Producer Unit) => cons f files) d)) (boolIf (has "D" xy) (cons f removed) removed))) (changedFiles rest) (deletedFiles rest)
+def badSegment : Text -> Bool := fun (s : Text) => matchesAny (textEq s) ["", ".", ".."]
+def relativePath : Text -> Bool := fun (p : Text) => boolNot (matchesAny badSegment (textSplit "/" p))
+def change : Checkout -> Text -> Changes -> Option Changes := fun (c : Checkout) (row : Text) (rest : Changes) => (fun (xy path : Text) => boolIf (every [supported xy, textEq (textSlice row 2 3) " ", intLt 3 (natToInt (textLen row)), relativePath path]) (bind (fsPath (textToBytes path)) (fun (f : FsPath) => some (includeFile xy f (impact c f) rest))) (missing Changes)) (textSlice row 0 2) (textSlice row 3 (textLen row))
 def mergeRow : Checkout -> Text -> Option Changes -> Option Changes := fun (c : Checkout) (row : Text) (rest : Option Changes) => boolIf (textEq row "") rest (bind rest (change c row))
 -- A staged deletion followed by an untracked replacement uses two
 -- records for the same name. The single empty terminator is also unique.
